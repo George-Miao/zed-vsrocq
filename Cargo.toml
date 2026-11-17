@@ -32,4 +32,4 @@ zed_extension_api = { git = "https://github.com/zed-industries/zed", rev = "c4d7
 [dev-dependencies]
 tree-sitter = "0.26.9"
 # Match the grammar revision in extension.toml.
-tree-sitter-rocq = { git = "https://github.com/aruzdh/tree-sitter-rocq", rev = "300fe33fc299c30f736fd56d8ef8a28b08acd4e6" }
+tree-sitter-rocq = { git = "https://github.com/George-Miao/tree-sitter-rocq", rev = "0270e6de4ce6b0a65a8da9bbcc1761fe3c586398" }

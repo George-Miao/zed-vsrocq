@@ -27,6 +27,8 @@ If the browser reports `Command blocked`, use the proof actions in Zed. If it re
 
 This extension associates `.v` files to Rocq. Verilog also uses that file extension. If both extensions are installed, select Rocq for proof files or set a project-level language association.
 
+Named quotation blocks, such as `[name| ... |]`, keep their contents separate from the surrounding Rocq code. Custom notation does not need to be registered with the highlighter.
+
 ### Proof progress in Zed
 
 Enable inlay hints in Zed to show `Checked to here` and `Checking...` beside the proof:
