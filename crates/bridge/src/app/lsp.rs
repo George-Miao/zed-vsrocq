@@ -9,7 +9,7 @@ use async_lsp::{AnyEvent, AnyNotification, AnyRequest, ErrorCode, LspService, Re
 use serde_json::Value;
 use snafu::{ResultExt, Snafu};
 
-use super::{App, Event};
+use super::{App, ClientRequest, Event};
 use crate::{
     Result,
     protocol::{self, Id, Message, Raw, Request, Response},
@@ -76,8 +76,8 @@ impl tower_service::Service<AnyRequest> for App {
         };
         let (reply, response) = flume::bounded(1);
         self.replies.insert(id.clone(), reply);
-        let result = incoming(request.method, request.params, Some(id.clone()))
-            .and_then(|request| self.client(Message::Request(request)));
+        let result =
+            incoming(request.method, request.params, Some(id.clone())).and_then(|request| self.client(request));
         if let Err(error) = result {
             if let Some(reply) = self.replies.remove(&id) {
                 let _ = reply.try_send(Err(error.into()));
@@ -109,8 +109,7 @@ impl LspService for App {
         if notification.method == "exit" {
             return ControlFlow::Break(Ok(()));
         }
-        let result = incoming(notification.method, notification.params, None)
-            .and_then(|request| self.client(Message::Request(request)));
+        let result = incoming(notification.method, notification.params, None).and_then(|request| self.client(request));
         match result {
             Ok(()) => ControlFlow::Continue(()),
             Err(error) => ControlFlow::Break(Err(async_lsp::Error::Protocol(error.to_string()))),
@@ -134,19 +133,23 @@ impl LspService for App {
 }
 
 impl App {
+    pub(super) fn request_editor(&mut self, message: Request, request: ClientRequest) -> Result<()> {
+        let response = tower_service::Service::call(&mut self.socket, request_to_client(message)?);
+        let tx = self.tx.clone();
+        compio::runtime::spawn(async move {
+            let result = response.await;
+            let _ = tx.try_send(Event::EditorResponse { request, result });
+        })
+        .detach();
+        Ok(())
+    }
+
     pub(super) fn output(&mut self, message: Message) -> Result<()> {
         match message {
             Message::Request(mut request) => {
                 if let Some(id) = request.id.take() {
-                    let request = request_to_client(request)?;
-                    let request = tower_service::Service::call(&mut self.socket, request);
-                    let tx = self.tx.clone();
-                    compio::runtime::spawn(async move {
-                        let result = request.await;
-                        let _ = tx.try_send(Event::EditorResponse { id, result });
-                    })
-                    .detach();
-                    return Ok(());
+                    let epoch = self.primary_epoch;
+                    return self.request_editor(request, ClientRequest::Primary { epoch, id });
                 }
                 let bytes = serde_json::to_vec(&request).context(EncodeNotificationSnafu)?;
                 let notification: AnyNotification = serde_json::from_slice(&bytes).context(DecodeNotificationSnafu)?;
