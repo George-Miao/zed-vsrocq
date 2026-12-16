@@ -176,7 +176,7 @@ pub(crate) fn merge(native: Option<&RawValue>, local: &[InlayHint], identity: Id
     if local.is_empty() {
         return native.map_or_else(|| raw(local), |native| Ok(native.to_owned()));
     }
-    let native: Option<Vec<Raw>> = native.map(decode).transpose()?.flatten();
+    let native: Option<Vec<&RawValue>> = native.map(decode).transpose()?.flatten();
     let native = native.unwrap_or_default();
     raw(&Merged {
         native: &native,
@@ -186,7 +186,7 @@ pub(crate) fn merge(native: Option<&RawValue>, local: &[InlayHint], identity: Id
 }
 
 struct Merged<'a> {
-    native: &'a [Raw],
+    native: &'a [&'a RawValue],
     local: &'a [InlayHint],
     identity: Identity<'a>,
 }
