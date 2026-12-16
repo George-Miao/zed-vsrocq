@@ -59,16 +59,21 @@ impl<R: AsyncRead> Reader<R> {
             self.buffer = buffer;
             let length = result.context(ReadInputSnafu)?;
             if length == 0 {
-                self.decoder.finish().context(DecodeFrameSnafu)?;
                 self.ended = true;
+                self.decoder.finish().context(DecodeFrameSnafu)?;
                 return Ok(None);
             }
             let pending = &mut self.pending;
-            self.decoder
-                .push(&self.buffer[..length], |body| {
-                    pending.push_back(serde_json::from_slice(body).context(DecodeMessageSnafu));
-                })
-                .context(DecodeFrameSnafu)?;
+            let result = self.decoder.push(&self.buffer[..length], |body| {
+                pending.push_back(serde_json::from_slice(body).context(DecodeMessageSnafu));
+            });
+            if let Err(error) = result.context(DecodeFrameSnafu) {
+                self.ended = true;
+                if pending.is_empty() {
+                    return Err(error);
+                }
+                pending.push_back(Err(error));
+            }
         }
     }
 }
@@ -120,15 +125,40 @@ mod tests {
     }
 
     #[test]
-    fn rejects_ambiguous_lengths() {
+    fn reports_ambiguous_lengths_after_all_prior_notifications() {
         compio::runtime::Runtime::new().unwrap().block_on(async {
-            let mut input = Reader::new(&b"Content-Length: 2\r\nContent-Length: 3\r\n\r\n{}"[..]);
-            assert!(matches!(
-                input.read().await,
-                Err(Error::DecodeFrame {
-                    source: weavatrix_lsp_wire::DecodeError::DuplicateContentLength,
-                })
-            ));
+            let malformed = b"Content-Length: 2\r\nContent-Length: 3\r\n\r\n{}";
+            for methods in [&[][..], &["first", "next"]] {
+                let mut bytes = Vec::new();
+                for method in methods {
+                    bytes.extend(frame(&format!(r#"{{"jsonrpc":"2.0","method":"{method}"}}"#)));
+                }
+                bytes.extend_from_slice(malformed);
+                let mut input = Reader::new(bytes.as_slice());
+                for &method in methods {
+                    let Some(Message::Request(notification)) = input.read().await.unwrap() else {
+                        panic!("the frame must be a notification");
+                    };
+                    assert_eq!(notification.method, method);
+                }
+                assert!(matches!(
+                    input.read().await,
+                    Err(Error::DecodeFrame {
+                        source: weavatrix_lsp_wire::DecodeError::DuplicateContentLength,
+                    })
+                ));
+                assert!(input.read().await.unwrap().is_none());
+            }
+        });
+    }
+
+    #[test]
+    fn reports_a_truncated_frame_only_once_at_eof() {
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            let bytes = frame(r#"{"jsonrpc":"2.0","method":"initialized"}"#);
+            let mut input = Reader::new(&bytes[..bytes.len() - 1]);
+            assert!(matches!(input.read().await, Err(Error::DecodeFrame { .. })));
+            assert!(input.read().await.unwrap().is_none());
         });
     }
 
