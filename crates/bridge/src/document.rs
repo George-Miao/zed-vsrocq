@@ -127,11 +127,6 @@ fn end_position(text: &str) -> Result<Position> {
     Ok(Position { line, character })
 }
 
-fn line_text(text: &str, line: usize) -> Option<&str> {
-    let line = text.split('\n').nth(line)?;
-    Some(line.strip_suffix('\r').unwrap_or(line))
-}
-
 fn offset(text: &str, position: Position) -> Result<usize> {
     let mut start = 0;
     for _ in 0..position.line {
@@ -140,17 +135,18 @@ fn offset(text: &str, position: Position) -> Result<usize> {
             .context(LineOutsideDocumentSnafu { line: position.line })?;
         start += length + 1;
     }
-    let line = line_text(&text[start..], 0).context(LineOutsideDocumentSnafu { line: position.line })?;
-    let mut units = 0;
-    for (byte, character) in line.char_indices() {
-        if units == position.character {
-            return Ok(start + byte);
-        }
-        units += character.len_utf16() as u32;
-        ensure!(units <= position.character, SplitSurrogateSnafu { position });
+    let mut chars = text[start..].chars();
+    let mut remaining = position.character as usize;
+    while remaining > 0 {
+        let character = chars.next().context(CharacterOutsideLineSnafu { position })?;
+        let line_end =
+            character == '\n' || (character == '\r' && (chars.as_str().is_empty() || chars.as_str().starts_with('\n')));
+        ensure!(!line_end, CharacterOutsideLineSnafu { position });
+        remaining = remaining
+            .checked_sub(character.len_utf16())
+            .context(SplitSurrogateSnafu { position })?;
     }
-    ensure!(units == position.character, CharacterOutsideLineSnafu { position });
-    Ok(start + line.len())
+    Ok(text.len() - chars.as_str().len())
 }
 
 #[cfg(test)]
@@ -207,6 +203,17 @@ mod tests {
         .unwrap();
         assert_eq!(doc.text, "ax.\nCheck nat.");
         assert_eq!(doc.version, 2);
+    }
+
+    #[test]
+    fn edits_can_replace_but_not_split_a_crlf_after_a_surrogate_pair() {
+        let mut doc = document("a\u{1f9a4}\r\nb");
+        assert!(matches!(
+            doc.change(2, &mut [change(Some(range((0, 3), (0, 4))), ".")]),
+            Err(Error::CharacterOutsideLine { .. })
+        ));
+        doc.change(2, &mut [change(Some(range((0, 3), (1, 0))), ".")]).unwrap();
+        assert_eq!(doc.text, "a\u{1f9a4}.b");
     }
 
     #[test]
