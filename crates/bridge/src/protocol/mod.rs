@@ -57,7 +57,7 @@ pub(crate) fn raw<T: Serialize + ?Sized>(value: &T) -> Result<Raw> {
     to_raw_value(value).context(EncodeValueSnafu)
 }
 
-pub(crate) fn decode<T: DeserializeOwned>(value: &RawValue) -> Result<T> {
+pub(crate) fn decode<'de, T: Deserialize<'de>>(value: &'de RawValue) -> Result<T> {
     serde_json::from_str(value.get()).context(DecodeValueSnafu)
 }
 
