@@ -62,28 +62,20 @@ impl Document {
         version: i64,
         changes: impl IntoIterator<Item = &'a mut TextDocumentContentChangeEvent>,
     ) -> Result<()> {
-        // Apply the batch to a temporary value so a malformed edit cannot leave
-        // half a batch.
-        let mut text = self.text.clone();
-        for change in changes {
-            if let Some(range) = change.range {
-                let start = offset(&text, range.start)?;
-                let end = offset(&text, range.end)?;
-                ensure!(start <= end, ReversedRangeSnafu { range });
-                text.replace_range(start..end, &change.text);
+        let mut changes = changes.into_iter();
+        if let Some(first) = changes.next() {
+            if let Some(second) = changes.next() {
+                // Each edit validates before writing, but a later edit can
+                // still fail.
+                let mut text = self.text.clone();
+                for change in [first, second].into_iter().chain(changes) {
+                    apply_change(&mut text, change)?;
+                }
+                self.text = text;
             } else {
-                // VsRocq requires a range even for legal full-document
-                // replacements.
-                let end = end_position(&text)?;
-                text.clear();
-                text.push_str(&change.text);
-                change.range = Some(Range {
-                    start: Position::default(),
-                    end,
-                });
+                apply_change(&mut self.text, first)?;
             }
         }
-        self.text = text;
         self.version = version;
         Ok(())
     }
@@ -116,6 +108,24 @@ impl Document {
 
 pub(crate) fn local_path(uri: &str) -> Option<PathBuf> {
     Url::parse(uri).ok()?.to_file_path().ok()
+}
+
+fn apply_change(text: &mut String, change: &mut TextDocumentContentChangeEvent) -> Result<()> {
+    let bytes = if let Some(range) = change.range {
+        let start = offset(text, range.start)?;
+        let end = offset(text, range.end)?;
+        ensure!(start <= end, ReversedRangeSnafu { range });
+        start..end
+    } else {
+        // VsRocq requires a range even for full-document replacements.
+        change.range = Some(Range {
+            start: Position::default(),
+            end: end_position(text)?,
+        });
+        0..text.len()
+    };
+    text.replace_range(bytes, &change.text);
+    Ok(())
 }
 
 fn end_position(text: &str) -> Result<Position> {
@@ -194,6 +204,14 @@ mod tests {
     }
 
     #[test]
+    fn empty_batch_only_updates_the_version() {
+        let mut doc = document("Check nat.");
+        doc.change(2, &mut []).unwrap();
+        assert_eq!(doc.text, "Check nat.");
+        assert_eq!(doc.version, 2);
+    }
+
+    #[test]
     fn applies_incremental_edits_against_each_previous_change() {
         let mut doc = document("a\u{1f9a4}b\nCheck nat.");
         doc.change(2, &mut [
@@ -214,6 +232,17 @@ mod tests {
         ));
         doc.change(2, &mut [change(Some(range((0, 3), (1, 0))), ".")]).unwrap();
         assert_eq!(doc.text, "a\u{1f9a4}.b");
+    }
+
+    #[test]
+    fn single_replacement_preserves_the_text_to_forward() {
+        let mut doc = document("old\n\u{1f9a4}");
+        let mut changes = [change(None, "Check nat.")];
+        doc.change(2, &mut changes).unwrap();
+        assert_eq!(changes[0].range, Some(range((0, 0), (1, 2))));
+        assert_eq!(changes[0].text, "Check nat.");
+        assert_eq!(doc.text, changes[0].text);
+        assert_eq!(doc.version, 2);
     }
 
     #[test]
