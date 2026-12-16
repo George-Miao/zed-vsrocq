@@ -132,7 +132,7 @@ enum Source {
 
 pub(crate) enum Event {
     EditorResponse {
-        id: Id,
+        request: ClientRequest,
         result: std::result::Result<serde_json::Value, async_lsp::ResponseError>,
     },
     Server {
@@ -186,8 +186,8 @@ enum Pending {
     Internal,
 }
 
-#[derive(Clone, Copy)]
-enum ClientRequest {
+pub(crate) enum ClientRequest {
+    Primary { epoch: u64, id: Id },
     Open,
     Setup,
     InlayRefresh,
@@ -260,7 +260,6 @@ struct App {
     initialized: bool,
     proofs: HashMap<String, ProofSession>,
     proof_epoch: u64,
-    client_requests: HashMap<String, ClientRequest>,
     request_serial: u64,
     request_prefix: String,
     setup_asked: bool,
@@ -298,7 +297,6 @@ pub(crate) async fn run(options: Options) -> Result<()> {
         initialized: false,
         proofs: HashMap::new(),
         proof_epoch: 0,
-        client_requests: HashMap::new(),
         request_serial: 0,
         request_prefix,
         setup_asked: false,
@@ -330,7 +328,15 @@ pub(crate) async fn run(options: Options) -> Result<()> {
 impl App {
     fn event(&mut self, event: Event) -> Result<()> {
         match event {
-            Event::EditorResponse { id, result } => self.client(Message::Response(lsp::native_response(id, result))),
+            Event::EditorResponse { request, result } => {
+                if let Some(response) = self.editor_reply(request, result)?
+                    && let Some(server) = &mut self.primary
+                    && let Err(error) = server.send(&response)
+                {
+                    self.primary_failed(error)?;
+                }
+                Ok(())
+            }
             Event::Server { role, epoch, message } => self
                 .server(role, epoch, message)
                 .or_else(|error| self.server_closed(role, epoch, error)),
@@ -371,35 +377,36 @@ impl App {
         format!("vsrocq-bridge:{}:{}", &self.request_prefix[..16], self.request_serial)
     }
 
-    fn client(&mut self, message: Message) -> Result<()> {
-        let mut request = match message {
-            Message::Response(response) => {
-                if let Id::String(id) = &response.id {
-                    if let Some(request) = self.client_requests.remove(id) {
-                        if matches!(request, ClientRequest::InlayRefresh) {
-                            self.hint_refresh.complete(response.result.is_ok());
-                            self.refresh_hints();
-                            return Ok(());
-                        }
-                        if matches!(request, ClientRequest::Setup)
-                            && protocol::result::<Option<MessageActionItem>>(&response)
-                                .ok()
-                                .flatten()
-                                .is_some_and(|action| action.title == "Open download and setup")
-                        {
-                            self.open_url(SETUP_URL.to_string())?;
-                        }
-                        return Ok(());
-                    }
+    fn editor_reply(
+        &mut self,
+        request: ClientRequest,
+        result: std::result::Result<serde_json::Value, async_lsp::ResponseError>,
+    ) -> Result<Option<Response>> {
+        match request {
+            ClientRequest::Primary { epoch, id } => {
+                // The replacement process can reuse the same JSON-RPC ID.
+                if epoch == self.primary_epoch {
+                    return Ok(Some(lsp::native_response(id, result)));
                 }
-                let error = self.primary.as_mut().and_then(|server| server.send(&response).err());
-                if let Some(error) = error {
-                    self.primary_failed(error)?;
-                }
-                return Ok(());
             }
-            Message::Request(request) => request,
-        };
+            ClientRequest::InlayRefresh => {
+                self.hint_refresh.complete(result.is_ok());
+                self.refresh_hints();
+            }
+            ClientRequest::Setup => {
+                if let Ok(value) = result
+                    && let Ok(action) = serde_json::from_value::<MessageActionItem>(value)
+                    && action.title == "Open download and setup"
+                {
+                    self.open_url(SETUP_URL.to_string())?;
+                }
+            }
+            ClientRequest::Open => {}
+        }
+        Ok(None)
+    }
+
+    fn client(&mut self, mut request: Request) -> Result<()> {
         let method = request.method.as_str();
         if method == "initialize" {
             let id = request
@@ -1438,14 +1445,10 @@ impl App {
         if !self.initialized || self.shutting_down || !self.hint_refresh.request() {
             return;
         }
-        let id = self.next_id();
-        self.client_requests.insert(id.clone(), ClientRequest::InlayRefresh);
-        let request = protocol::request("workspace/inlayHint/refresh", Some(Id::String(id.clone())), &());
-        let sent = request
+        let sent = protocol::request("workspace/inlayHint/refresh", None, &())
             .map_err(Error::from)
-            .and_then(|request| self.output(Message::Request(request)));
+            .and_then(|request| self.request_editor(request, ClientRequest::InlayRefresh));
         if sent.is_err() {
-            self.client_requests.remove(&id);
             self.hint_refresh.complete(false);
         }
     }
@@ -1516,28 +1519,23 @@ impl App {
             return Ok(());
         }
         self.setup_asked = true;
-        let id = self.next_id();
-        self.client_requests.insert(id.clone(), ClientRequest::Setup);
-        self.output(Message::Request(protocol::request(
-            "window/showMessageRequest",
-            Some(Id::String(id)),
-            &ShowMessageRequestParams {
-                typ: MessageType::WARNING,
-                message: "VsRocq needs a local Rocq and vsrocq-language-server toolchain. Open the official download \
-                          and setup instructions? Nothing will be downloaded or installed automatically."
-                    .into(),
-                actions: Some(vec![
-                    MessageActionItem {
-                        title: "Open download and setup".into(),
-                        properties: HashMap::new(),
-                    },
-                    MessageActionItem {
-                        title: "Not now".into(),
-                        properties: HashMap::new(),
-                    },
-                ]),
-            },
-        )?))
+        let request = protocol::request("window/showMessageRequest", None, &ShowMessageRequestParams {
+            typ: MessageType::WARNING,
+            message: "VsRocq needs a local Rocq and vsrocq-language-server toolchain. Open the official download and \
+                      setup instructions? Nothing will be downloaded or installed automatically."
+                .into(),
+            actions: Some(vec![
+                MessageActionItem {
+                    title: "Open download and setup".into(),
+                    properties: HashMap::new(),
+                },
+                MessageActionItem {
+                    title: "Not now".into(),
+                    properties: HashMap::new(),
+                },
+            ]),
+        })?;
+        self.request_editor(request, ClientRequest::Setup)
     }
 
     fn open_browser(&mut self) -> Result<()> {
@@ -1547,18 +1545,13 @@ impl App {
     }
 
     fn open_url(&mut self, url: String) -> Result<()> {
-        let id = self.next_id();
-        self.client_requests.insert(id.clone(), ClientRequest::Open);
-        self.output(Message::Request(protocol::request(
-            "window/showDocument",
-            Some(Id::String(id)),
-            &ShowDocumentParams {
-                uri: url.parse::<url::Url>().context(error::OpenUrlSnafu)?,
-                external: Some(true),
-                take_focus: Some(true),
-                selection: None,
-            },
-        )?))
+        let request = protocol::request("window/showDocument", None, &ShowDocumentParams {
+            uri: url.parse::<url::Url>().context(error::OpenUrlSnafu)?,
+            external: Some(true),
+            take_focus: Some(true),
+            selection: None,
+        })?;
+        self.request_editor(request, ClientRequest::Open)
     }
 }
 
@@ -1638,7 +1631,7 @@ mod tests {
         config::Config,
         document::{Document, Position},
         process::Reaper,
-        protocol::{self, Diagnostics, Id, Message, ProofView, Raw, Request},
+        protocol::{self, Diagnostics, Id, ProofView, Raw, Request},
     };
 
     #[test]
@@ -1723,7 +1716,6 @@ mod tests {
                 initialized: false,
                 proofs: HashMap::new(),
                 proof_epoch: 0,
-                client_requests: HashMap::new(),
                 request_serial: 0,
                 request_prefix: "test-request-prefix".into(),
                 setup_asked: false,
@@ -1735,11 +1727,11 @@ mod tests {
     }
 
     fn notify(app: &mut App, method: &str, params: &str) {
-        app.client(Message::Request(Request {
+        app.client(Request {
             method: method.into(),
             params: Some(serde_json::from_str(params).unwrap()),
             id: None,
-        }))
+        })
         .unwrap();
     }
 
@@ -1747,11 +1739,11 @@ mod tests {
         let id = Id::Number(42.into());
         let (reply, response) = flume::bounded(1);
         app.replies.insert(id.clone(), reply);
-        app.client(Message::Request(Request {
+        app.client(Request {
             method: method.into(),
             params: Some(params),
             id: Some(id),
-        }))
+        })
         .unwrap();
         response.try_recv().unwrap()
     }
@@ -1866,17 +1858,32 @@ mod tests {
     }
 
     #[test]
+    fn restarted_server_does_not_receive_editor_replies_for_reused_ids() {
+        with_app(|app| {
+            app.primary_epoch = 2;
+            for id in [Id::Number(42.into()), Id::String("42".into())] {
+                let owner = |epoch| ClientRequest::Primary { epoch, id: id.clone() };
+                let stale = app.editor_reply(owner(1), Ok(serde_json::json!(["old"]))).unwrap();
+                assert!(stale.is_none());
+                let current = app
+                    .editor_reply(owner(2), Ok(serde_json::json!(["new"])))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(current.id, id);
+                assert_eq!(protocol::result::<Vec<String>>(&current).unwrap(), ["new"]);
+            }
+        });
+    }
+
+    #[test]
     fn rejected_global_refresh_responses_are_private_and_do_not_stop_hint_requests() {
         with_app(|app| {
-            let id = "vsrocq-private-refresh".to_string();
-            app.client_requests.insert(id.clone(), ClientRequest::InlayRefresh);
-            app.client(Message::Response(protocol::failure(
-                Id::String(id),
-                -32601,
-                "refresh not supported",
-            )))
-            .unwrap();
-            assert!(app.client_requests.is_empty());
+            let error = async_lsp::ResponseError::new(async_lsp::ErrorCode::METHOD_NOT_FOUND, "refresh not supported");
+            assert!(
+                app.editor_reply(ClientRequest::InlayRefresh, Err(error))
+                    .unwrap()
+                    .is_none()
+            );
             assert!(inlays(app, "file:///proof.v", Position::new(0, 0), Position::new(0, 0)).is_empty());
         });
     }
