@@ -32,9 +32,6 @@ pub(crate) enum Error {
     #[snafu(display("cannot resolve the VsRocq block-on-error position"))]
     BlockedPosition { source: document::Error },
 
-    #[snafu(display("VsRocq block-on-error range {range:?} is outside its sentence map"))]
-    BlockedRangeOutsideMap { range: Range },
-
     #[snafu(display("VsRocq documentState has an unknown row format"))]
     UnknownRowFormat,
 
@@ -131,7 +128,9 @@ impl Navigation {
                 let position = document
                     .byte_offset(position.context(MissingCursorPositionSnafu)?)
                     .context(CursorPositionSnafu)?;
-                self.sentences.iter().rposition(|sentence| sentence.stop <= position)
+                self.sentences
+                    .partition_point(|sentence| sentence.stop <= position)
+                    .checked_sub(1)
             }
             _ => return UnsupportedCommandSnafu { action }.fail(),
         };
@@ -176,15 +175,11 @@ impl Navigation {
         let Some(current) = self.current else {
             return Ok(());
         };
-        if stop > self.sentences[current].stop {
-            return Ok(());
-        }
-        let failed = self
-            .sentences
-            .iter()
-            .position(|sentence| sentence.stop >= stop)
-            .context(BlockedRangeOutsideMapSnafu { range })?;
-        self.current = failed.checked_sub(1);
+        // Keep only sentences strictly before the error. Restrict the search
+        // to the current prefix so a later error cannot advance navigation.
+        self.current = self.sentences[..=current]
+            .partition_point(|sentence| sentence.stop < stop)
+            .checked_sub(1);
         Ok(())
     }
 }
@@ -309,6 +304,34 @@ mod tests {
                 .target(&doc, "run-to-cursor", Some(Position { line: 0, character: 0 }))
                 .unwrap(),
             Target::Top
+        );
+    }
+
+    #[test]
+    fn cursor_includes_an_exact_end_but_an_error_excludes_it() {
+        let doc = document("A.  B. C.");
+        let rows = "[1] A. (0 -> 2) (executed)\n[2] B. (4 -> 6) (executed)\n[3] C. (7 -> 9) (not executed)";
+        let mut navigation = Navigation::parse(&doc, &dump(rows)).unwrap();
+        let first = super::Range::new(Position::new(0, 0), Position::new(0, 2));
+        let second = super::Range::new(Position::new(0, 4), Position::new(0, 6));
+        for column in [2, 3, 4, 5] {
+            assert_eq!(
+                navigation
+                    .target(&doc, "run-to-cursor", Some(Position::new(0, column)))
+                    .unwrap(),
+                Target::Sentence(first)
+            );
+        }
+        let third = super::Range::new(Position::new(0, 7), Position::new(0, 9));
+        navigation.blocked(&doc, third).unwrap();
+        assert_eq!(
+            navigation.target(&doc, "step-forward", None).unwrap(),
+            Target::Sentence(second)
+        );
+        navigation.blocked(&doc, second).unwrap();
+        assert_eq!(
+            navigation.target(&doc, "step-forward", None).unwrap(),
+            Target::Sentence(second)
         );
     }
 
