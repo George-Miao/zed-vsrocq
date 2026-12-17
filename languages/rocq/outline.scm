@@ -5,3 +5,6 @@
 (inductive_command (inductive_definition name: (ident) @name)) @item
 (section_command (ident) @name) @item
 (module_command (ident) @name) @item
+(ltac_definition "Ltac" @context name: (ident) @name) @item
+(notation_command "Notation" @context (notation_declaration notation: (string) @name)) @item
+(reserved_notation_command "Reserved" @context "Notation" @context notation: (string) @name) @item
